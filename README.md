@@ -3,7 +3,7 @@
 **Author:** Dr Merwan Roudane
 **Email:** [merwanroudane920@gmail.com](mailto:merwanroudane920@gmail.com)
 **GitHub:** <https://github.com/merwanroudane/hybridecon>
-**Version:** 0.2.0
+**Version:** 0.3.0
 **License:** MIT
 
 `hybridecon` is a single Python package that implements every hybrid
@@ -648,7 +648,7 @@ import hybridecon as he
 
 he.set_seed(seed=42)        # numpy / random / torch
 he.OUTDIR                   # Path object
-he.__version__              # "0.2.0"
+he.__version__              # "0.3.0"
 he.__author__               # "Dr Merwan Roudane"
 he.__email__                # "merwanroudane920@gmail.com"
 he.__url__                  # GitHub URL
@@ -705,7 +705,7 @@ class TrainConfig:
 If you use `hybridecon` in academic work, please cite:
 
 > Roudane, M. (2026). *hybridecon: A unified Python library for hybrid AI–
-> econometric volatility, risk and macro forecasting.* Version 0.2.0.
+> econometric volatility, risk and macro forecasting.* Version 0.3.0.
 > <https://github.com/merwanroudane/hybridecon>
 
 BibTeX:
@@ -716,7 +716,7 @@ BibTeX:
   title   = {hybridecon: A unified Python library for hybrid AI--econometric
              volatility, risk and macro forecasting},
   year    = {2026},
-  version = {0.2.0},
+  version = {0.3.0},
   url     = {https://github.com/merwanroudane/hybridecon}
 }
 ```

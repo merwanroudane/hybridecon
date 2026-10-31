@@ -56,6 +56,16 @@ from .regime import HMMRegime
 from .utils import build_sequences, train_val_test_split, standardize, OUTDIR
 
 
+def _estimation_end(n_obs: int, test: float = 0.2) -> int:
+    """End of the estimation sample for an econometric stage (exclusive).
+
+    Conservative start of the hold-out block that ``train_val_test_split``
+    carves from the windowed data, so the econometric parameters never see
+    the test observations.
+    """
+    return n_obs - int(n_obs * test)
+
+
 # ===========================================================================
 # Base class
 # ===========================================================================
@@ -132,7 +142,8 @@ class _GARCHDeepBase(HybridBase):
     def __init__(self, lookback: int = 20, hidden: int = 64, layers: int = 1,
                  dropout: float = 0.1,
                  garch_kwargs: Optional[dict] = None,
-                 train_cfg: Optional[TrainConfig] = None):
+                 train_cfg: Optional[TrainConfig] = None,
+                 no_lookahead: bool = True):
         super().__init__(name=self.__class__.__name__)
         self.lookback = lookback
         self.hidden = hidden
@@ -140,11 +151,13 @@ class _GARCHDeepBase(HybridBase):
         self.dropout = dropout
         self.garch_kwargs = garch_kwargs or {"vol": "GARCH", "p": 1, "q": 1, "dist": "t"}
         self.train_cfg = train_cfg or TrainConfig()
+        self.no_lookahead = no_lookahead
 
     def fit(self, returns):
         r = np.asarray(returns, dtype=float).ravel()
-        # 1) econometric stage
-        self.garch_ = GARCH(**self.garch_kwargs).fit(r)
+        # 1) econometric stage (parameters estimated before the test block)
+        end = _estimation_end(len(r)) if self.no_lookahead else None
+        self.garch_ = GARCH(**self.garch_kwargs).fit(r, last_obs=end)
         sigma = self.garch_.conditional_volatility
         eps = self.garch_.standardized_residuals
         self.vol_in_sample_ = sigma
@@ -157,6 +170,7 @@ class _GARCHDeepBase(HybridBase):
         X = np.lib.stride_tricks.sliding_window_view(feat, (self.lookback, feat.shape[1]))
         X = X.squeeze(1)[:-1].astype(np.float32)
         y = target[self.lookback:].astype(np.float32)
+        self._feat = feat
         # split
         (Xtr, Xv, Xte), (ytr, yv, yte) = train_val_test_split(X, y, val=0.1, test=0.2)
         Xtr_s, Xv_s, Xte_s, mu, sd = standardize(Xtr, Xv, Xte)
@@ -181,11 +195,18 @@ class _GARCHDeepBase(HybridBase):
         return self
 
     def forecast(self, horizon: int = 1) -> np.ndarray:
-        # iterate 1-step rolling: feed last lookback feature window through net
-        torch_pred = self.trainer_.predict
-        sigma_path = self.garch_.forecast(horizon=horizon)
-        # use deep net only for the immediate horizon, scale with sigma_path
-        return np.asarray(sigma_path)
+        """Volatility forecast: GARCH path, first step corrected by the net.
+
+        The net is a one-step model (it predicts the next squared standardized
+        return from the last ``lookback`` days), so steps 2..horizon follow
+        the GARCH path.
+        """
+        sigma_path = np.asarray(self.garch_.forecast(horizon=horizon), dtype=float).copy()
+        mu, sd = self._scaler
+        window = ((self._feat[-self.lookback:] - mu) / sd)[None].astype(np.float32)
+        z2 = float(np.ravel(self.trainer_.predict(window))[0])
+        sigma_path[0] *= np.sqrt(max(z2, 1e-12))
+        return sigma_path
 
 
 class GARCHLSTM(_GARCHDeepBase):
@@ -277,37 +298,45 @@ class HARLSTMGARCH(HybridBase):
     def __init__(self, lookback: int = 22, hidden: int = 64,
                  train_cfg: Optional[TrainConfig] = None,
                  garch_kwargs: Optional[dict] = None,
-                 rv_window: int = 22):
+                 rv_window: int = 22,
+                 no_lookahead: bool = True):
         super().__init__(name=self.name)
         self.lookback = lookback; self.hidden = hidden
         self.train_cfg = train_cfg or TrainConfig()
         self.garch_kwargs = garch_kwargs or {"vol": "GARCH", "p": 1, "q": 1, "dist": "t"}
         self.rv_window = rv_window
+        self.no_lookahead = no_lookahead
 
     def fit(self, returns):
         r = np.asarray(returns, dtype=float).ravel()
+        end = _estimation_end(len(r)) if self.no_lookahead else len(r)
         # daily realized vol proxy
         rv = pd.Series(r).rolling(self.rv_window).std().bfill().to_numpy()
-        # 1) HAR
-        self.har_ = HAR().fit(rv)
-        har_resid = self.har_.resid_
+        # 1) HAR, estimated before the test block, applied to the whole series
+        self.har_ = HAR().fit(rv[:end])
+        har_fit = self.har_.predict(rv)
+        self.har_._last_rv = rv
+        har_resid = rv[-len(har_fit):] - har_fit
         # pad
         if len(har_resid) < len(rv):
             har_resid = np.r_[np.zeros(len(rv) - len(har_resid)), har_resid]
+        self._har_resid = har_resid
         # 2) LSTM on residuals
         X, y = build_sequences(har_resid, self.lookback)
         (Xtr, Xv, Xte), (yt, yv, yte) = train_val_test_split(X, y, val=0.1, test=0.2)
         Xtr_s, Xv_s, Xte_s, mu, sd = standardize(Xtr, Xv, Xte)
+        self._scaler = (mu, sd)
         net = make_lstm(input_size=1, hidden=self.hidden, layers=1, dropout=0.1)
         self.trainer_ = Trainer(net, loss="huber", cfg=self.train_cfg)
         self.trainer_.fit(Xtr_s, yt, Xv_s, yv)
         self.history_ = self.trainer_.history_
         # 3) GARCH on returns
-        self.garch_ = GARCH(**self.garch_kwargs).fit(r)
+        self.garch_ = GARCH(**self.garch_kwargs).fit(
+            r, last_obs=end if self.no_lookahead else None)
         self.vol_in_sample_ = self.garch_.conditional_volatility
         # combined RV forecast
         nl = self.trainer_.predict(Xte_s)
-        har_part = self.har_.predict(rv)[-len(yte):]
+        har_part = har_fit[-len(yte):]
         rv_pred = har_part + nl
         rv_true = rv[-len(yte):]
         self.metrics_ = ev.evaluate_point_forecast(rv_true, rv_pred)
@@ -317,7 +346,12 @@ class HARLSTMGARCH(HybridBase):
         return self
 
     def forecast(self, horizon: int = 1) -> np.ndarray:
-        return self.har_.forecast(horizon=horizon)
+        """HAR path, first step corrected by the LSTM residual model."""
+        out = np.asarray(self.har_.forecast(horizon=horizon), dtype=float).copy()
+        mu, sd = self._scaler
+        window = ((self._har_resid[-self.lookback:] - mu) / sd).reshape(1, -1, 1).astype(np.float32)
+        out[0] += float(np.ravel(self.trainer_.predict(window))[0])
+        return out
 
 
 # ===========================================================================
@@ -529,24 +563,29 @@ class DeepQuantileVaR(HybridBase):
 
     def __init__(self, alpha: float = 0.05, lookback: int = 20, hidden: int = 64,
                  train_cfg: Optional[TrainConfig] = None,
-                 garch_kwargs: Optional[dict] = None):
+                 garch_kwargs: Optional[dict] = None,
+                 no_lookahead: bool = True):
         super().__init__(name=self.name)
         self.alpha = alpha
         self.lookback = lookback; self.hidden = hidden
         self.train_cfg = train_cfg or TrainConfig(epochs=80)
         self.garch_kwargs = garch_kwargs or {"vol": "GARCH", "dist": "t"}
+        self.no_lookahead = no_lookahead
 
     def fit(self, returns):
         r = np.asarray(returns, dtype=float).ravel()
-        self.garch_ = GARCH(**self.garch_kwargs).fit(r)
+        end = _estimation_end(len(r)) if self.no_lookahead else None
+        self.garch_ = GARCH(**self.garch_kwargs).fit(r, last_obs=end)
         sigma = self.garch_.conditional_volatility
         self.vol_in_sample_ = sigma
         feat = np.column_stack([r, sigma]).astype(np.float32)
         X = np.lib.stride_tricks.sliding_window_view(feat, (self.lookback, 2)).squeeze(1)
         X = X[:-1].astype(np.float32)
         y = r[self.lookback:].astype(np.float32)
+        self._feat = feat
         (Xtr, Xv, Xte), (yt, yv, yte) = train_val_test_split(X, y, val=0.1, test=0.2)
-        Xtr_s, Xv_s, Xte_s, *_ = standardize(Xtr, Xv, Xte)
+        Xtr_s, Xv_s, Xte_s, mu, sd = standardize(Xtr, Xv, Xte)
+        self._scaler = (mu, sd)
         net = make_lstm(input_size=2, hidden=self.hidden, layers=1, dropout=0.1)
         loss = pinball_loss_factory(self.alpha)
         self.trainer_ = Trainer(net, loss=loss, cfg=self.train_cfg)
@@ -565,8 +604,13 @@ class DeepQuantileVaR(HybridBase):
         return self
 
     def forecast(self, horizon: int = 1) -> np.ndarray:
-        last = float(self.forecast_[-1]) if self.forecast_ is not None else 0.0
-        return np.full(horizon, last)
+        """VaR forecast: the one-step quantile of the net from the last window,
+        scaled along the GARCH volatility path for steps 2..horizon."""
+        mu, sd = self._scaler
+        window = ((self._feat[-self.lookback:] - mu) / sd)[None].astype(np.float32)
+        var1 = float(np.ravel(self.trainer_.predict(window))[0])
+        sigma_path = np.asarray(self.garch_.forecast(horizon=horizon), dtype=float)
+        return var1 * sigma_path / sigma_path[0]
 
 
 # ===========================================================================
@@ -578,21 +622,30 @@ class RegimeAwareLSTMGARCH(HybridBase):
 
     def __init__(self, n_states: int = 2, lookback: int = 20, hidden: int = 64,
                  train_cfg: Optional[TrainConfig] = None,
-                 garch_kwargs: Optional[dict] = None):
+                 garch_kwargs: Optional[dict] = None,
+                 no_lookahead: bool = True):
         super().__init__(name=self.name)
         self.n_states = n_states; self.lookback = lookback; self.hidden = hidden
         self.train_cfg = train_cfg or TrainConfig(epochs=50)
         self.garch_kwargs = garch_kwargs or {"vol": "GJR-GARCH", "dist": "t"}
+        self.no_lookahead = no_lookahead
 
     def fit(self, returns):
         r = np.asarray(returns, dtype=float).ravel()
-        self.garch_ = GARCH(**self.garch_kwargs).fit(r)
+        end = _estimation_end(len(r)) if self.no_lookahead else len(r)
+        self.garch_ = GARCH(**self.garch_kwargs).fit(
+            r, last_obs=end if self.no_lookahead else None)
         sigma = self.garch_.conditional_volatility
         self.vol_in_sample_ = sigma
-        # regime detection on (|r|, sigma)
+        # regime detection on (|r|, sigma): HMM estimated before the test block;
+        # with no_lookahead the states are forward-filtered (date t uses data up to t)
         feats = np.column_stack([np.abs(r), sigma])
-        self.regime_ = HMMRegime(n_states=self.n_states).fit(feats)
-        self.states_ = self.regime_.states
+        self.regime_detector_ = HMMRegime(n_states=self.n_states)
+        self.regime_ = self.regime_detector_.fit(feats[:end])
+        if self.no_lookahead:
+            self.states_ = self.regime_detector_.filter_states(feats)
+        else:
+            self.states_ = self.regime_.states
         # build per-regime LSTMs
         feat = np.column_stack([r, sigma]).astype(np.float32)
         target = (r / np.maximum(sigma, 1e-8)) ** 2
@@ -603,7 +656,8 @@ class RegimeAwareLSTMGARCH(HybridBase):
         (Xtr, Xv, Xte), (yt, yv, yte) = train_val_test_split(X, y, val=0.1, test=0.2)
         ntr = len(Xtr); nv = len(Xv)
         s_tr, s_v, s_te = s[:ntr], s[ntr:ntr + nv], s[-len(yte):]
-        Xtr_s, Xv_s, Xte_s, *_ = standardize(Xtr, Xv, Xte)
+        Xtr_s, Xv_s, Xte_s, mu, sd = standardize(Xtr, Xv, Xte)
+        self._scaler = (mu, sd); self._feat = feat
         self.trainers_ = {}
         for k in range(self.n_states):
             mtr = (s_tr == k); mv = (s_v == k)
@@ -633,8 +687,16 @@ class RegimeAwareLSTMGARCH(HybridBase):
         return self
 
     def forecast(self, horizon: int = 1) -> np.ndarray:
-        last = float(self.vol_in_sample_[-1])
-        return np.full(horizon, last)
+        """GARCH volatility path, first step corrected by the LSTM head of the
+        current (filtered) regime; GARCH alone when that regime has no head."""
+        sigma_path = np.asarray(self.garch_.forecast(horizon=horizon), dtype=float).copy()
+        head = self.trainers_.get(int(self.states_[-1]))
+        if head is not None:
+            mu, sd = self._scaler
+            window = ((self._feat[-self.lookback:] - mu) / sd)[None].astype(np.float32)
+            z2 = float(np.ravel(head.predict(window))[0])
+            sigma_path[0] *= np.sqrt(max(z2, 1e-12))
+        return sigma_path
 
     def plot(self, prefix: Optional[str] = None):
         super().plot(prefix=prefix)

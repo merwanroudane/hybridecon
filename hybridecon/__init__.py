@@ -17,7 +17,7 @@ __url__ = "https://github.com/merwanroudane/hybridecon"
 try:
     __version__ = _md.version("hybridecon")
 except _md.PackageNotFoundError:
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"
 
 # top-level convenience re-exports
 from . import data, diagnostics, econometric, deep, hybrids, regime, evaluate, viz

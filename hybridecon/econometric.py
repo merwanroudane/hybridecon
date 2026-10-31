@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+import math
 import numpy as np
 import pandas as pd
 from arch import arch_model
@@ -42,7 +43,16 @@ class GARCH:
         self._fit = None
         self._scale = 1.0
 
-    def fit(self, returns):
+    def fit(self, returns, last_obs: Optional[int] = None):
+        """Estimate the model.
+
+        last_obs : int, optional
+            Estimate the parameters on the first ``last_obs`` observations
+            only, then filter the whole series with those fixed parameters.
+            Use it to keep a hold-out sample out of the estimation. (``arch``
+            recomputes the initial variance from the whole series; its effect
+            on the filtered path dies out geometrically.)
+        """
         r = np.asarray(returns, dtype=float).ravel()
         # arch likes log-returns scaled by 100 for stability
         if self.rescale and np.std(r) < 1.0:
@@ -62,7 +72,12 @@ class GARCH:
         if self.vol_kind not in ("APARCH",):
             kw.pop("power", None)
         am = arch_model(r, **kw)
-        self._fit = am.fit(disp="off", show_warning=False)
+        if last_obs is None:
+            self._est = am.fit(disp="off", show_warning=False)
+            self._fit = self._est
+        else:
+            self._est = am.fit(disp="off", show_warning=False, last_obs=int(last_obs))
+            self._fit = am.fix(self._est.params)
         return self
 
     @property
@@ -83,18 +98,18 @@ class GARCH:
         return np.sqrt(var) / self._scale
 
     def summary(self) -> str:
-        return str(self._fit.summary())
+        return str(self._est.summary())
 
     @property
     def params(self) -> pd.Series:
-        return self._fit.params
+        return self._est.params
 
     @property
     def loglik(self) -> float:
-        return float(self._fit.loglikelihood)
+        return float(self._est.loglikelihood)
 
     def aic_bic(self) -> dict:
-        return {"AIC": float(self._fit.aic), "BIC": float(self._fit.bic),
+        return {"AIC": float(self._est.aic), "BIC": float(self._est.bic),
                 "loglik": self.loglik}
 
 
@@ -221,14 +236,14 @@ class HAR:
     @staticmethod
     def _features(rv: np.ndarray):
         rv = np.asarray(rv, dtype=float).ravel()
-        n = len(rv)
-        d = rv[:-1]
-        w = pd.Series(rv).rolling(5).mean().shift(1).to_numpy()[:-0]
-        m = pd.Series(rv).rolling(22).mean().shift(1).to_numpy()[:-0]
-        # align
-        T = min(len(d), len(w) - 1, len(m) - 1)
-        X = np.column_stack([np.ones(T), d[-T:], w[-T:], m[-T:]])
-        y = rv[-T:]
+        df = pd.DataFrame({
+            "y": rv,
+            "d": pd.Series(rv).shift(1),
+            "w": pd.Series(rv).rolling(5).mean().shift(1),
+            "m": pd.Series(rv).rolling(22).mean().shift(1)
+        }).dropna()
+        X = np.column_stack([np.ones(len(df)), df["d"], df["w"], df["m"]])
+        y = df["y"].values
         return X, y
 
     def fit(self, rv):
@@ -428,7 +443,7 @@ class GAS:
             sig2 = np.exp(f[t])
             x = (r[t] - mu) ** 2
             denom = (nu - 2) * sig2 + x
-            ll += (np.log(np.math.gamma((nu + 1) / 2)) - np.log(np.math.gamma(nu / 2))
+            ll += (np.log(math.gamma((nu + 1) / 2)) - np.log(math.gamma(nu / 2))
                    - 0.5 * np.log(np.pi * (nu - 2) * sig2)
                    - 0.5 * (nu + 1) * np.log(1 + x / denom))
             s = (1 + nu) * x / denom - 1
